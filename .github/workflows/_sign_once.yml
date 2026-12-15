@@ -1,0 +1,76 @@
+name: Right Forum Auto Sign-in (Single Attempt)
+
+on:
+  workflow_call:
+    inputs:
+      retry_count:
+        description: "当前换 IP 重试次数（0 为首次执行，1~3 为第 1~3 次重试）"
+        required: true
+        type: number
+      is_final:
+        description: "是否为最后一次尝试"
+        required: true
+        type: boolean
+    outputs:
+      succeeded:
+        description: "本次签到是否成功"
+        value: ${{ jobs.run.outputs.succeeded }}
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      succeeded: ${{ steps.sign.outputs.succeeded }}
+    steps:
+      - name: 重试前错峰等待
+        if: ${{ inputs.retry_count > 0 }}
+        run: sleep 15
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Print Runner IP
+        run: echo "Attempt retry_count=${{ inputs.retry_count }}, Runner IP: $(curl -4 -s --max-time 5 ifconfig.me || echo unknown)"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run sign script
+        id: sign
+        env:
+          COOKIE_RIGHT_FORUM: ${{ secrets.COOKIE_RIGHT_FORUM }}
+          SIGN_MAX_DELAY: ${{ secrets.SIGN_MAX_DELAY || 0 }}
+          PUSH_ENABLED: ${{ secrets.PUSH_ENABLED || true }}
+          WXPUSHER_TOKEN: ${{ secrets.WXPUSHER_TOKEN || '' }}
+          WXPUSHER_UID: ${{ secrets.WXPUSHER_UID || '' }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || '' }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || '' }}
+          LARK_TOKEN: ${{ secrets.LARK_TOKEN || '' }}
+          RIGHT_FORUM_URL: ${{ secrets.RIGHT_FORUM_URL || 'https://www.right.com.cn/forum' }}
+          RETRY_COUNT: ${{ inputs.retry_count }}
+          IS_FINAL_ATTEMPT: ${{ inputs.is_final }}
+        run: |
+          set +e
+          python -u sign.py
+          exit_code=$?
+          set -e
+          if [ "$exit_code" -eq 0 ]; then
+            echo "succeeded=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "succeeded=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fail workflow if final attempt failed
+        if: ${{ steps.sign.outputs.succeeded != 'true' && inputs.is_final }}
+        run: |
+          echo "已达到最大独立 Job 换 IP 重试次数（${{ inputs.retry_count }}次），恩山签到仍失败。" >&2
+          exit 1

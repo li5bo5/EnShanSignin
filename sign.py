@@ -23,6 +23,20 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 BASE_URL = os.environ.get("RIGHT_FORUM_URL", "https://www.right.com.cn/forum").rstrip('/')
+
+
+def _get_retry_count() -> int:
+    raw = os.environ.get("RETRY_COUNT", "0").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+# 当前独立 Job 换 IP 重试计数（0 表示首次执行，1~3 表示第 1~3 次重试）
+RETRY_COUNT = _get_retry_count()
+# 是否为最后一次尝试（仅在成功或最后一次尝试失败时推送失败告警）
+IS_FINAL_ATTEMPT = os.environ.get("IS_FINAL_ATTEMPT", "true").strip().lower() == "true"
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -101,6 +115,7 @@ def build_session(cookie_str: str) -> requests.Session:
 
     if not cookies_dict:
         logger.error("No cookies parsed from COOKIE_RIGHT_FORUM")
+        notify(False, "COOKIE_RIGHT_FORUM 格式无效，未解析出 Cookie")
         sys.exit(1)
 
     logger.info(f"Parsed {len(cookies_dict)} cookies: {list(cookies_dict.keys())}")
@@ -120,15 +135,15 @@ def build_session(cookie_str: str) -> requests.Session:
     return s
 
 
-def check_login(session: requests.Session) -> str | None:
-    """检查登录状态，返回用户名"""
+def check_login(session: requests.Session) -> tuple[str | None, str]:
+    """检查登录状态，返回 (用户名, 失败原因)"""
     logger.info("Checking login...")
     try:
         r = session.get(f"{BASE_URL}/forum.php", timeout=15, allow_redirects=True)
         body = decode_response(r)
     except Exception as e:
         logger.error(f"Request failed: {e}")
-        return None
+        return None, f"网络请求异常: {e}"
 
     # 调试：输出响应状态和关键信息
     logger.info(f"Response status: {r.status_code}, final URL: {r.url}")
@@ -149,7 +164,12 @@ def check_login(session: requests.Session) -> str | None:
             logger.info(f"Second response status: {r.status_code}")
         except Exception as e:
             logger.error(f"Second request failed: {e}")
-            return None
+            return None, f"网络请求异常: {e}"
+
+    # 识别 WAF / IP 403 拦截，避免误报为 Cookie 过期
+    if r.status_code == 403:
+        logger.warning("HTTP 403 Forbidden — 机房 IP 被 WAF 安全策略拦截（非 Cookie 失效）")
+        return None, "HTTP 403 Forbidden（机房 IP 被 WAF 拦截）"
 
     # 检查登录标记
     if "退出" in body or "注销" in body or "logging" in body:
@@ -167,10 +187,10 @@ def check_login(session: requests.Session) -> str | None:
             if m and m.group(1).strip():
                 username = m.group(1).strip()
                 logger.info(f"Logged in as: {username}")
-                return username
+                return username, ""
 
         logger.info("Logged in (username not extracted)")
-        return "unknown"
+        return "unknown", ""
 
     # 输出调试信息帮助排查
     if len(body) < 500:
@@ -179,7 +199,7 @@ def check_login(session: requests.Session) -> str | None:
         logger.warning(f"Response body sample: {body[:500]}")
 
     logger.warning("Cookie expired or invalid — no login markers found")
-    return None
+    return None, "Cookie invalid or expired"
 
 
 def get_formhash(session: requests.Session) -> str | None:
@@ -495,6 +515,7 @@ def notify(result: bool, message: str, username: str = "", stats: dict = None):
     print("")
     print("=" * 50)
     print(f"Time: {now.strftime('%Y-%m-%d %H:%M:%S')} (CST)  Result: {'✅' if result else '❌'} {message}")
+    print(f"Retry: {RETRY_COUNT}次")
     print(f"URL:  {BASE_URL}")
     if result:
         print(f"OK:   {message}")
@@ -504,9 +525,10 @@ def notify(result: bool, message: str, username: str = "", stats: dict = None):
 
     gh_output = os.environ.get("GITHUB_OUTPUT")
     if gh_output:
-        with open(gh_output, "a") as f:
+        safe_message = str(message).replace("\r", " ").replace("\n", " ")
+        with open(gh_output, "a", encoding="utf-8") as f:
             f.write(f"sign_result={'success' if result else 'failed'}\n")
-            f.write(f"sign_message={message}\n")
+            f.write(f"sign_message={safe_message}\n")
             f.write(f"sign_time={now_str}\n")
 
     # --- 推送模板 ---
@@ -531,18 +553,30 @@ def notify(result: bool, message: str, username: str = "", stats: dict = None):
             parts.append(f"等级: {stats['level']}")
         stats_line = " | ".join(parts) if parts else ""
 
-        summary = f"✅ Right.com.cn 签到成功\n\n签到时间: {now_str}\n\n{user_line}\n✅ {reward_line} ({now_str})"
+        summary = (
+            f"✅ Right.com.cn 签到成功\n\n"
+            f"签到时间: {now_str}\n"
+            f"重试次数：{RETRY_COUNT}次\n\n"
+            f"{user_line}\n"
+            f"✅ {reward_line} ({now_str})"
+        )
         if stats_line:
             summary += f"\n📊 {stats_line}"
         push_success(summary)
     else:
         summary = (
             f"❌ Right.com.cn 签到失败\n\n"
-            f"签到时间: {now_str}\n\n"
+            f"签到时间: {now_str}\n"
+            f"重试次数：{RETRY_COUNT}次\n\n"
             f"原因: {message}\n"
             f"URL: {BASE_URL}"
         )
-        push_failure(summary)
+        if IS_FINAL_ATTEMPT:
+            push_failure(summary)
+        else:
+            logger.info(
+                f"本次签到失败（当前重试次数：{RETRY_COUNT}次），暂不推送失败通知，交由下一个独立 Job 换 IP 重试"
+            )
 
 
 def random_delay():
@@ -555,6 +589,10 @@ def random_delay():
       1800      → 最多等30分钟
     每天基于日期做种子，同一天延迟固定
     """
+    if RETRY_COUNT > 0:
+        print(f"🔁 换 IP 重试（第 {RETRY_COUNT} 次），跳过随机延迟")
+        return
+
     max_delay_env = os.environ.get("SIGN_MAX_DELAY", "").strip()
     try:
         max_delay = int(max_delay_env) if max_delay_env else 0
@@ -584,6 +622,7 @@ def main():
     print("right-forum auto sign-in")
     print(f"URL: {BASE_URL}")
     print(f"SIGN_MAX_DELAY: {sign_max or '0'}s")
+    print(f"RETRY_COUNT: {RETRY_COUNT}")
     print("=" * 50)
 
     # 随机延迟
@@ -597,9 +636,9 @@ def main():
 
     session = build_session(cookie_str)
 
-    username = check_login(session)
+    username, login_err = check_login(session)
     if not username:
-        notify(False, "Cookie invalid or expired")
+        notify(False, login_err or "Cookie invalid or expired")
         sys.exit(1)
 
     formhash = get_formhash(session)
