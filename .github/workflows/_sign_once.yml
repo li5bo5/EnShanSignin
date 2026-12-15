@@ -34,7 +34,8 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Print Runner IP
-        run: echo "Attempt retry_count=${{ inputs.retry_count }}, Runner IP: $(curl -4 -s --max-time 5 ifconfig.me || echo unknown)"
+        run: |
+          echo "Attempt retry_count=${{ inputs.retry_count }}, Runner IP is $(curl -4 -s --max-time 5 ifconfig.me || echo unknown)"
 
       - name: Set up Python
         uses: actions/setup-python@v7
