@@ -4,6 +4,7 @@ Right.com.cn 论坛每日自动签到脚本
 Discuz 论坛 + 签到功能
 """
 
+import json
 import re
 import os
 import sys
@@ -135,6 +136,23 @@ def build_session(cookie_str: str) -> requests.Session:
     return s
 
 
+def detect_waf_or_captcha(r: requests.Response, body: str) -> str | None:
+    """识别阿里云 ESA / WAF 的 403 IP 拦截与滑动人机验证页，返回明确原因。"""
+    tengine_err = (r.headers.get("X-Tengine-Error") or "").lower()
+    if (
+        "http_security_level_rule" in tengine_err
+        or "AliyunCaptcha" in body
+        or "aliyunCaptcha" in body
+        or "请完成以下操作，验证您是真人" in body
+    ):
+        return "触发阿里云 ESA 滑动人机验证（需浏览器真人验证）"
+
+    if r.status_code == 403 or "ip_access_rule" in tengine_err:
+        return "HTTP 403 Forbidden（机房 IP 被 WAF 拦截）"
+
+    return None
+
+
 def check_login(session: requests.Session) -> tuple[str | None, str]:
     """检查登录状态，返回 (用户名, 失败原因)"""
     logger.info("Checking login...")
@@ -148,6 +166,12 @@ def check_login(session: requests.Session) -> tuple[str | None, str]:
     # 调试：输出响应状态和关键信息
     logger.info(f"Response status: {r.status_code}, final URL: {r.url}")
     logger.info(f"Response length: {len(body)} chars")
+
+    # 识别 WAF 403 / 阿里云 ESA 人机验证
+    waf_reason = detect_waf_or_captcha(r, body)
+    if waf_reason:
+        logger.warning(f"WAF/CAPTCHA detected on forum.php: {waf_reason}")
+        return None, waf_reason
 
     # 检测 Cloudflare 保护
     if r.status_code == 521 or 'window.onload=setTimeout' in body or 'Cloudflare' in body:
@@ -166,28 +190,36 @@ def check_login(session: requests.Session) -> tuple[str | None, str]:
             logger.error(f"Second request failed: {e}")
             return None, f"网络请求异常: {e}"
 
-    # 识别 WAF / IP 403 拦截，避免误报为 Cookie 过期
-    if r.status_code == 403:
-        logger.warning("HTTP 403 Forbidden — 机房 IP 被 WAF 安全策略拦截（非 Cookie 失效）")
-        return None, "HTTP 403 Forbidden（机房 IP 被 WAF 拦截）"
+        waf_reason = detect_waf_or_captcha(r, body)
+        if waf_reason:
+            logger.warning(f"WAF/CAPTCHA detected after retry: {waf_reason}")
+            return None, waf_reason
 
-    # 检查登录标记
-    if "退出" in body or "注销" in body or "logging" in body:
-        # 多种方式提取用户名
+    # 严格检查 Discuz 真实登录标记（避免未登录页里的 mod=logging 触发误判）
+    has_logout_link = bool(
+        re.search(r'action=logout', body, re.I)
+        or re.search(r'class="[^"]*\bvwmy\b[^"]*"', body)
+        or "退出</a>" in body
+        or "注销</a>" in body
+    )
+    if has_logout_link:
+        # 多种方式提取用户名，并排除"登录/注册"等非用户名按钮文案
+        invalid_names = {"登录", "立即登录", "注册", "立即注册", "退出", "注销"}
         patterns = [
-            r'<a[^>]*href="[^" ]*space-uid-\d+[^" ]*"[^>]*>([^<]+)</a>',
-            r'title="([^"]+)"[^>]*class="[^" ]*vwmy[^" ]*"',
+            r'<strong[^>]*class="[^"]*\bvwmy\b[^"]*"[^>]*>\s*<a[^>]*>([^<]+)</a>',
+            r'<a[^>]*class="[^"]*\bvwmy\b[^"]*"[^>]*>([^<]+)</a>',
+            r'title="访问我的空间"[^>]*>([^<]+)</a>',
+            r'<a[^>]*href="[^"]*space-uid-\d+[^"]*"[^>]*title="访问我的空间"[^>]*>([^<]+)</a>',
             r'<a[^>]*id="umenu"[^>]*>([^<]+)</a>',
             r'welcomemessage[^>]*>([^<]+)<',
-            r'<em[^>]*>([^<]{2,20})</em>',
-            r'title="[^"]*"[^>]*>([^<]+)<',
         ]
         for pat in patterns:
             m = re.search(pat, body)
-            if m and m.group(1).strip():
-                username = m.group(1).strip()
-                logger.info(f"Logged in as: {username}")
-                return username, ""
+            if m:
+                candidate = m.group(1).strip()
+                if candidate and candidate not in invalid_names:
+                    logger.info(f"Logged in as: {candidate}")
+                    return candidate, ""
 
         logger.info("Logged in (username not extracted)")
         return "unknown", ""
@@ -198,8 +230,8 @@ def check_login(session: requests.Session) -> tuple[str | None, str]:
     elif len(body) > 500:
         logger.warning(f"Response body sample: {body[:500]}")
 
-    logger.warning("Cookie expired or invalid — no login markers found")
-    return None, "Cookie invalid or expired"
+    logger.warning("Cookie expired or invalid — no valid Discuz login markers found")
+    return None, "Cookie 已失效或未登录（请重新获取 COOKIE_RIGHT_FORUM）"
 
 
 def get_formhash(session: requests.Session) -> str | None:
@@ -328,6 +360,7 @@ def do_sign(session: requests.Session, formhash: str) -> tuple[bool, str, dict]:
     ]
     
     sign_url = None
+    last_waf_reason = None
     for path in sign_paths:
         try:
             test_url = f"{BASE_URL}{path}"
@@ -335,6 +368,11 @@ def do_sign(session: requests.Session, formhash: str) -> tuple[bool, str, dict]:
                 "Referer": f"{BASE_URL}/forum.php",
             })
             body = decode_response(r)
+            waf_reason = detect_waf_or_captcha(r, body)
+            if waf_reason:
+                logger.warning(f"Sign path {path} blocked: {waf_reason}")
+                last_waf_reason = waf_reason
+                break
             if "签到" in body or "qiandao" in r.url:
                 sign_url = test_url
                 logger.info(f"Found sign page: {sign_url}")
@@ -342,15 +380,22 @@ def do_sign(session: requests.Session, formhash: str) -> tuple[bool, str, dict]:
         except Exception as e:
             logger.warning(f"Test path {path} failed: {e}")
             continue
-    
+
+    if last_waf_reason:
+        return False, last_waf_reason, {}
+
     if not sign_url:
         return False, "Cannot find sign page", {}
-    
+
     try:
         r = session.get(sign_url, timeout=15, headers={
             "Referer": f"{BASE_URL}/forum.php",
         })
         page_body = decode_response(r)
+        waf_reason = detect_waf_or_captcha(r, page_body)
+        if waf_reason:
+            logger.warning(f"Sign page blocked: {waf_reason}")
+            return False, waf_reason, {}
     except Exception as e:
         return False, f"Cannot access sign page: {e}", {}
 
@@ -465,6 +510,34 @@ def do_sign(session: requests.Session, formhash: str) -> tuple[bool, str, dict]:
 
         logger.info(f"Response ({len(body)} chars): {body[:500]}")
 
+        waf_reason = detect_waf_or_captcha(r, body)
+        if waf_reason:
+            logger.warning(f"Sign POST blocked: {waf_reason}")
+            return False, waf_reason, {}
+
+        # 优先解析 JSON 响应（避免 Unicode 转义如 \u8bf7\u5148\u767b\u5f55 漏判或误判）
+        stripped = body.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                payload = json.loads(stripped)
+                if isinstance(payload, dict):
+                    msg = str(payload.get("message") or payload.get("msg") or "")
+                    ok = payload.get("success")
+                    if "未登录" in msg or "请先登录" in msg:
+                        return False, f"Cookie 已失效（接口返回：{msg}）", {}
+                    if "已签" in msg or "已经签到" in msg:
+                        return True, "今日已签到", extract_sign_stats(msg)
+                    if ok is True or "签到成功" in msg:
+                        return True, msg or "签到成功", extract_sign_stats(msg)
+                    if ok is False:
+                        logger.warning(f"JSON sign rejected: {msg or payload}")
+                        continue
+            except ValueError:
+                pass
+
+        if "未登录" in body or "请先登录" in body:
+            return False, "Cookie 已失效（接口返回：请先登录）", {}
+
         # 检查是否是统计信息，避免误判
         if "今日已签" in body and "今日已签到：" in body:
             logger.info("Response contains statistical info, not personal sign status")
@@ -473,8 +546,8 @@ def do_sign(session: requests.Session, formhash: str) -> tuple[bool, str, dict]:
             logger.info(f"Sign status detected: 今日已签, stats: {stats}")
             return True, "今日已签到", stats
 
-        # 签到成功
-        if "签到成功" in body or "恭喜" in body or "获得" in body:
+        # 签到成功（移除过宽的 "积分" 关键词，避免普通页面导航栏触发假成功）
+        if "签到成功" in body or "恭喜" in body:
             stats = extract_sign_stats(body)
             logger.info(f"Sign success detected: {stats}")
             return True, "签到成功", stats
@@ -485,18 +558,9 @@ def do_sign(session: requests.Session, formhash: str) -> tuple[bool, str, dict]:
             logger.info(f"Sign popup success: {stats}")
             return True, "签到成功", stats
 
-        # 二零CMS 签到成功
-        if "签到成功" in body or "获得" in body or "积分" in body:
-            stats = extract_sign_stats(body)
-            logger.info(f"二零CMS sign success: {stats}")
-            return True, "签到成功", stats
-
         if "不正确" in body or "请重新选择" in body:
             logger.info("Mood rejected, trying next...")
             continue
-
-        if "未登录" in body or "请先登录" in body:
-            return False, "Cookie expired", {}
 
         # 输出详细的响应内容，帮助调试
         logger.info(f"Full response sample: {body[:1000]}")
