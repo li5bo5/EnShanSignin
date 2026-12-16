@@ -222,7 +222,7 @@ def perform_daily_login(session: requests.Session) -> tuple[bool, str, str, dict
         except Exception as exc:
             logger.info(f"Credit page optional fetch skipped: {exc}")
 
-    return True, "每日登录成功", username, info
+    return True, "登录成功", username, info
 
 
 def notify(result: bool, message: str, username: str = "", info: dict[str, str] | None = None) -> None:
@@ -254,9 +254,10 @@ def notify(result: bool, message: str, username: str = "", info: dict[str, str] 
             detail_parts.append(f"用户组: {info['group']}")
 
         summary = (
-            f"✅ 恩山每日自动登录成功\n\n"
+            f"✅ 恩山登录成功\n\n"
             f"登录时间: {now_str}\n"
-            f"重试次数：{RETRY_COUNT}次\n\n"
+            f"重试次数：{RETRY_COUNT}次\n"
+            f"备注: 来自GitHub\n\n"
             f"账号: {user_line}\n"
             f"✅ {message}"
         )
@@ -265,9 +266,10 @@ def notify(result: bool, message: str, username: str = "", info: dict[str, str] 
         push_success(summary)
     else:
         summary = (
-            f"❌ 恩山每日自动登录失败\n\n"
+            f"❌ 恩山登录失败\n\n"
             f"登录时间: {now_str}\n"
-            f"重试次数：{RETRY_COUNT}次\n\n"
+            f"重试次数：{RETRY_COUNT}次\n"
+            f"备注: 来自GitHub\n\n"
             f"原因: {message}\n"
             f"URL: {BASE_URL}/forum.php"
         )

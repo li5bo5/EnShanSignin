@@ -620,7 +620,8 @@ def notify(result: bool, message: str, username: str = "", stats: dict = None):
         summary = (
             f"✅ Right.com.cn 签到成功\n\n"
             f"签到时间: {now_str}\n"
-            f"重试次数：{RETRY_COUNT}次\n\n"
+            f"重试次数：{RETRY_COUNT}次\n"
+            f"备注: 来自GitHub\n\n"
             f"{user_line}\n"
             f"✅ {reward_line} ({now_str})"
         )
@@ -631,7 +632,8 @@ def notify(result: bool, message: str, username: str = "", stats: dict = None):
         summary = (
             f"❌ Right.com.cn 签到失败\n\n"
             f"签到时间: {now_str}\n"
-            f"重试次数：{RETRY_COUNT}次\n\n"
+            f"重试次数：{RETRY_COUNT}次\n"
+            f"备注: 来自GitHub\n\n"
             f"原因: {message}\n"
             f"URL: {BASE_URL}"
         )
