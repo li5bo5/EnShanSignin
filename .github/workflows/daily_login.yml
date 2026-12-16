@@ -1,0 +1,49 @@
+name: Right Forum Daily Login
+
+on:
+  schedule:
+    # 每天北京时间 08:05 运行（UTC 00:05）
+    - cron: '5 0 * * *'
+  workflow_dispatch:  # 手动触发
+
+permissions:
+  contents: read
+
+jobs:
+  login:
+    name: 每日登录（首次）
+    uses: ./.github/workflows/_daily_login_once.yml
+    with:
+      retry_count: 0
+      is_final: false
+    secrets: inherit
+
+  retry_1:
+    name: 换 IP 重试（第 1 次）
+    needs: [login]
+    if: ${{ !cancelled() && needs.login.outputs.succeeded != 'true' }}
+    uses: ./.github/workflows/_daily_login_once.yml
+    with:
+      retry_count: 1
+      is_final: false
+    secrets: inherit
+
+  retry_2:
+    name: 换 IP 重试（第 2 次）
+    needs: [login, retry_1]
+    if: ${{ !cancelled() && needs.login.outputs.succeeded != 'true' && needs.retry_1.outputs.succeeded != 'true' }}
+    uses: ./.github/workflows/_daily_login_once.yml
+    with:
+      retry_count: 2
+      is_final: false
+    secrets: inherit
+
+  retry_3:
+    name: 换 IP 重试（第 3 次）
+    needs: [login, retry_1, retry_2]
+    if: ${{ !cancelled() && needs.login.outputs.succeeded != 'true' && needs.retry_1.outputs.succeeded != 'true' && needs.retry_2.outputs.succeeded != 'true' }}
+    uses: ./.github/workflows/_daily_login_once.yml
+    with:
+      retry_count: 3
+      is_final: true
+    secrets: inherit
