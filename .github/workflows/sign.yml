@@ -2,16 +2,40 @@ name: Right Forum Auto Sign-in
 
 on:
   schedule:
-    # 每天 00:30 运行（北京时间）
-    - cron: '0 0 * * *'  # UTC 时间，对应北京时间 08:00
-  workflow_dispatch:  # 手动触发
+    # 每天北京时间 08:00 运行（UTC 00:00）
+    - cron: '0 0 * * *'
+  workflow_dispatch:  # 手动触发（手动触发时不受暂停期限制）
 
 permissions:
   contents: read
 
 jobs:
+  gate:
+    name: 检查暂停状态
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Check resume date
+        id: check
+        env:
+          TZ: Asia/Shanghai
+          RESUME_DATE: '2027-01-16'
+        run: |
+          today="$(date +%F)"
+          echo "Today (CST): $today, Resume date: $RESUME_DATE, Event: ${{ github.event_name }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ ! "$today" < "$RESUME_DATE" ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "状态：正常执行签到"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "状态：暂停中（将于 ${RESUME_DATE} 自动恢复）"
+          fi
+
   sign:
     name: 签到（首次）
+    needs: [gate]
+    if: ${{ needs.gate.outputs.should_run == 'true' }}
     uses: ./.github/workflows/_sign_once.yml
     with:
       retry_count: 0
@@ -20,8 +44,8 @@ jobs:
 
   retry_1:
     name: 换 IP 重试（第 1 次）
-    needs: [sign]
-    if: ${{ !cancelled() && needs.sign.outputs.succeeded != 'true' }}
+    needs: [gate, sign]
+    if: ${{ !cancelled() && needs.gate.outputs.should_run == 'true' && needs.sign.outputs.succeeded != 'true' }}
     uses: ./.github/workflows/_sign_once.yml
     with:
       retry_count: 1
@@ -30,8 +54,8 @@ jobs:
 
   retry_2:
     name: 换 IP 重试（第 2 次）
-    needs: [sign, retry_1]
-    if: ${{ !cancelled() && needs.sign.outputs.succeeded != 'true' && needs.retry_1.outputs.succeeded != 'true' }}
+    needs: [gate, sign, retry_1]
+    if: ${{ !cancelled() && needs.gate.outputs.should_run == 'true' && needs.sign.outputs.succeeded != 'true' && needs.retry_1.outputs.succeeded != 'true' }}
     uses: ./.github/workflows/_sign_once.yml
     with:
       retry_count: 2
@@ -40,8 +64,8 @@ jobs:
 
   retry_3:
     name: 换 IP 重试（第 3 次）
-    needs: [sign, retry_1, retry_2]
-    if: ${{ !cancelled() && needs.sign.outputs.succeeded != 'true' && needs.retry_1.outputs.succeeded != 'true' && needs.retry_2.outputs.succeeded != 'true' }}
+    needs: [gate, sign, retry_1, retry_2]
+    if: ${{ !cancelled() && needs.gate.outputs.should_run == 'true' && needs.sign.outputs.succeeded != 'true' && needs.retry_1.outputs.succeeded != 'true' && needs.retry_2.outputs.succeeded != 'true' }}
     uses: ./.github/workflows/_sign_once.yml
     with:
       retry_count: 3
